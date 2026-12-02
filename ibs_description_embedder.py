@@ -883,6 +883,11 @@ def read_existing_description(epub_path, opf_path):
             data = z.read(opf_path).decode('utf-8')
         m = re.search(r'<dc:description[^>]*>(.*?)</dc:description>',
                       data, re.S)
+        if not m:
+            # variante senza prefisso ma con namespace DC (bug 2026-12-02):
+            # <description xmlns="http://purl.org/dc/elements/1.1/">...</description>
+            m = re.search(r'<description[^>]*xmlns="http://purl\.org/dc/elements/1\.1/"[^>]*>(.*?)</description>',
+                          data, re.S)
         if m:
             import html as _html
             return _html.unescape(m.group(1)).strip()
@@ -906,7 +911,27 @@ def rewrite_epub(epub_path, opf_path, new_description, new_tag=None):
         entries = [(i, z.read(i.filename)) for i in z.infolist()]
 
     desc_html = escape(new_description)
-    if re.search(r'<dc:description[^>]*/>', data):
+    # Variante senza prefisso ma con namespace DC (bug 2026-12-02, es.
+    # segnaposto <description xmlns="...">EDGT3023263</description>):
+    # la regex su <dc:description> non la matcha e il tool aggiungeva una
+    # SECONDA dc:description lasciando il segnaposto. Si rimuovono prima
+    # eventuali dc:description duplicate, poi si sostituisce l'elemento
+    # prefix-less con una dc:description canonica.
+    if re.search(r'<description[^>]*xmlns="http://purl\.org/dc/elements/1\.1/"[^>]*(/>|>)', data):
+        data = re.sub(r'<dc:description[^>]*/>\s*', '', data)
+        data = re.sub(r'<dc:description[^>]*>.*?</dc:description>\s*',
+                      '', data, flags=re.S)
+        if re.search(r'<description[^>]*xmlns="http://purl\.org/dc/elements/1\.1/"[^>]*/>', data):
+            new_data = re.sub(
+                r'<description([^>]*xmlns="http://purl\.org/dc/elements/1\.1/"[^>]*)/>',
+                lambda m: '<dc:description>%s</dc:description>' % desc_html,
+                data, count=1)
+        else:
+            new_data = re.sub(
+                r'<description[^>]*xmlns="http://purl\.org/dc/elements/1\.1/"[^>]*>.*?</description>',
+                '<dc:description>%s</dc:description>' % desc_html,
+                data, count=1, flags=re.S)
+    elif re.search(r'<dc:description[^>]*/>', data):
         # descrizione self-closing (<dc:description/>): la regex di
         # sostituzione sotto non troverebbe </dc:description> e re.sub
         # restituirebbe la stringa invariata riportando successo
