@@ -90,10 +90,51 @@ AMAZON_MARKETPLACES = ('https://www.amazon.it', 'https://www.amazon.com',
 # anonima (spesso esaurita: HTTP 429). Env: GOOGLE_BOOKS_API_KEY
 GOOGLE_API_KEY = os.environ.get('GOOGLE_BOOKS_API_KEY', '')
 ALGOLIA_APP_ID = 'FBVFK8AIGY'
-ALGOLIA_API_KEY = '460ca8aeaa21b30a35784e7125bfca37'
+# NB (2026-12-03): IBS ha RITIRATO la chiave statica del frontend (403) e ora
+# ruota la chiave ogni ora: il sito la ottiene da /algolia-search-config
+# (JSON {apiKey, expiresIn}) e la mette in sessionStorage. La chiave è anche
+# vincolata al Referer https://www.ibs.it/. Quindi: niente chiave hardcoded
+# valida, si fetcha la config e si cachea fino a scadenza.
+ALGOLIA_API_KEY = '460ca8aeaa21b30a35784e7125bfca37'  # legacy, fallback ultimo
+ALGOLIA_CONFIG_URL = 'https://www.ibs.it/algolia-search-config'
 ALGOLIA_INDEX = 'prd_IBS'
 ALGOLIA_URL = 'https://%s-dsn.algolia.net/1/indexes/%s/query' % (
     ALGOLIA_APP_ID.lower(), ALGOLIA_INDEX)
+
+_algolia_key_cache = {'key': None, 'expires_at': 0.0}
+
+
+def _get_algolia_key(session, force=False):
+    """Chiave Algolia corrente di IBS.it.
+
+    Dal 2026-12-03 la chiave ruota ogni ora: si ottiene da
+    /algolia-search-config ({apiKey, expiresIn}) e va usata con header
+    'Referer: https://www.ibs.it/'. Cache in-process fino a 2 minuti
+    prima della scadenza; fallback (inutile ma innocuo) alla chiave
+    statica legacy se l'endpoint non risponde.
+    """
+    now = time.time()
+    if not force and _algolia_key_cache['key'] \
+            and now < _algolia_key_cache['expires_at']:
+        return _algolia_key_cache['key']
+    try:
+        resp = session.get(ALGOLIA_CONFIG_URL, timeout=TIMEOUT, headers={
+            'Accept': 'application/json',
+            'User-Agent': HEADERS.get('User-Agent') or
+            ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+             '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'),
+        })
+        if resp.ok:
+            cfg = resp.json()
+            key = cfg.get('apiKey')
+            if key:
+                ttl = max(60, int(cfg.get('expiresIn') or 3600) - 120)
+                _algolia_key_cache['key'] = key
+                _algolia_key_cache['expires_at'] = now + ttl
+                return key
+    except Exception:
+        pass
+    return ALGOLIA_API_KEY
 
 HEADERS = {
     'User-Agent': ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
@@ -192,22 +233,33 @@ def _hit_to_result(hit):
 
 
 def _algolia_query(session, query, hits_per_page=15):
-    """Esegue una query sull'API Algolia di IBS. Ritorna la lista di hit."""
+    """Esegue una query sull'API Algolia di IBS. Ritorna la lista di hit.
+
+    Su 401/403 (chiave ruotata) forza il refresh della chiave e riprova
+    una volta.
+    """
     headers = {
-        'X-Algolia-API-Key': ALGOLIA_API_KEY,
         'X-Algolia-Application-Id': ALGOLIA_APP_ID,
         'Content-Type': 'application/json',
         'Referer': BASE_URL,
     }
     payload = {'params': 'query=%s&hitsPerPage=%d'
                % (quote(query), hits_per_page)}
-    try:
-        resp = session.post(ALGOLIA_URL, headers=headers, json=payload,
-                            timeout=TIMEOUT)
-        resp.raise_for_status()
-        return resp.json().get('hits', [])
-    except Exception:
-        return []
+    for attempt in (1, 2):
+        headers['X-Algolia-API-Key'] = _get_algolia_key(
+            session, force=(attempt == 2))
+        try:
+            resp = session.post(ALGOLIA_URL, headers=headers, json=payload,
+                                timeout=TIMEOUT)
+            if resp.status_code in (401, 403) and attempt == 1:
+                _algolia_key_cache['key'] = None
+                _algolia_key_cache['expires_at'] = 0.0
+                continue
+            resp.raise_for_status()
+            return resp.json().get('hits', [])
+        except Exception:
+            return []
+    return []
 
 
 def search_ibs(query, session):

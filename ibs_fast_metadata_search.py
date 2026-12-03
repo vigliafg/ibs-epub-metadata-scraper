@@ -55,10 +55,50 @@ HEADERS = {
 TIMEOUT = 30
 
 # Algolia credentials (extracted from ibs.it frontend JS)
+# NB (2026-12-03): IBS ha RITIRATO la chiave statica del frontend (403) e ora
+# ruota la chiave ogni ora: il sito la ottiene da /algolia-search-config
+# (JSON {apiKey, expiresIn}) e la mette in sessionStorage. La chiave è anche
+# vincolata al Referer https://www.ibs.it/. Quindi: niente chiave hardcoded
+# valida, si fetcha la config e si cachea fino a scadenza.
 ALGOLIA_APP_ID = 'FBVFK8AIGY'
-ALGOLIA_API_KEY = '460ca8aeaa21b30a35784e7125bfca37'
+ALGOLIA_API_KEY = '460ca8aeaa21b30a35784e7125bfca37'  # legacy, fallback ultimo
+ALGOLIA_CONFIG_URL = 'https://www.ibs.it/algolia-search-config'
 ALGOLIA_INDEX = 'prd_IBS'
 ALGOLIA_URL = 'https://%s-dsn.algolia.net/1/indexes/%s/query' % (ALGOLIA_APP_ID.lower(), ALGOLIA_INDEX)
+
+_algolia_key_cache = {'key': None, 'expires_at': 0.0}
+
+
+def _get_algolia_key(session, force=False):
+    '''Chiave Algolia corrente di IBS.it.
+
+    Dal 2026-12-03 la chiave ruota ogni ora: si ottiene da
+    /algolia-search-config ({apiKey, expiresIn}) e va usata con header
+    'Referer: https://www.ibs.it/'. Cache in-process fino a 2 minuti
+    prima della scadenza; fallback (inutile ma innocuo) alla chiave
+    statica legacy se l'endpoint non risponde.
+    '''
+    now = time.time()
+    if not force and _algolia_key_cache['key'] \
+            and now < _algolia_key_cache['expires_at']:
+        return _algolia_key_cache['key']
+    try:
+        resp = session.get(ALGOLIA_CONFIG_URL, timeout=10, headers={
+            'Accept': 'application/json',
+            'User-Agent': HEADERS.get('User-Agent') or
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
+        })
+        if resp.ok:
+            cfg = resp.json()
+            key = cfg.get('apiKey')
+            if key:
+                ttl = max(60, int(cfg.get('expiresIn') or 3600) - 120)
+                _algolia_key_cache['key'] = key
+                _algolia_key_cache['expires_at'] = now + ttl
+                return key
+    except Exception:
+        pass
+    return ALGOLIA_API_KEY
 
 # Register Dublin Core namespaces for EPUB metadata
 for prefix, uri in {
@@ -326,7 +366,6 @@ def search_ibs(query):
     session = get_session()
     url = ALGOLIA_URL
     headers = {
-        'X-Algolia-API-Key': ALGOLIA_API_KEY,
         'X-Algolia-Application-Id': ALGOLIA_APP_ID,
         'Content-Type': 'application/json',
         'Referer': 'https://www.ibs.it/',
@@ -335,13 +374,21 @@ def search_ibs(query):
         'params': 'query=%s&hitsPerPage=15' % quote(query)
     }
 
-    try:
-        resp = session.post(url, headers=headers, json=payload, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-        return _parse_algolia_hits({'results': [data]})
-    except Exception:
-        return []
+    for attempt in (1, 2):
+        headers['X-Algolia-API-Key'] = _get_algolia_key(
+            session, force=(attempt == 2))
+        try:
+            resp = session.post(url, headers=headers, json=payload, timeout=10)
+            if resp.status_code in (401, 403) and attempt == 1:
+                _algolia_key_cache['key'] = None
+                _algolia_key_cache['expires_at'] = 0.0
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            return _parse_algolia_hits({'results': [data]})
+        except Exception:
+            return []
+    return []
 
 
 def _clean_description(desc):
